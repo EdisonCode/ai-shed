@@ -73,6 +73,18 @@ func isRule(line string) bool {
 	return true
 }
 
+// feedbackDraftFix is what the owner does at a worker that shows the
+// feedback-draft prompt. shed does not press the key: the prompt belongs to
+// the tool, and a wrong key would send a draft of the session.
+const feedbackDraftFix = "its tool shows the feedback-draft prompt and waits for a key: press 0 in the worker's window; it dismisses and sends nothing"
+
+// feedbackDraftPrompt reports whether the screen shows the tool's
+// feedback-draft prompt, which holds the worker until a person answers it.
+func feedbackDraftPrompt(screen string) bool {
+	screen = strings.ToLower(screen)
+	return strings.Contains(screen, "1 to review") && strings.Contains(screen, "2 to send") && strings.Contains(screen, "0 to dismiss")
+}
+
 // squeeze drops every space, so that text the box wrapped onto several lines
 // compares with the line that was typed.
 func squeeze(s string) string {

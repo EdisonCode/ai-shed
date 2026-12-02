@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/edisoncode/ai-shed/internal/config"
@@ -37,6 +38,9 @@ type Issue struct {
 	// PRsUnread says why the lister could not read the repo's open or
 	// merged pull requests; those of OpenPRs and MergedPRs are then nil.
 	PRsUnread string `json:"-"`
+	// Stale is set when GitHub could not be read and the issue comes from
+	// the last good list.
+	Stale *Stale `json:"-"`
 	// Verify is set by the reader when the issue's repository verifies a
 	// handed-back pull request before the owner reviews it.
 	Verify bool `json:"-"`
@@ -172,14 +176,17 @@ type GH struct{}
 
 func (GH) List(ctx context.Context, src config.IssueSource) ([]Issue, error) {
 	issues, err := listCache.get(sourceKey(src), func() ([]Issue, error) {
-		issues, err := openIssues(ctx, src)
+		issues, err := readWithRetry(ctx, src, func() ([]Issue, error) { return openIssues(ctx, src) })
 		if err != nil {
 			return nil, err
 		}
 		open, openErr := openPRCache.get(src.Repo, func() (map[int]PR, error) { return openPRs(ctx, src.Repo) })
 		merged, mergedErr := mergedPRCache.get(src.Repo, func() (map[int]bool, error) { return recentlyMerged(ctx, src.Repo) })
 		withPRs(issues, open, openErr, merged, mergedErr)
-		if err := cachedDeps(ctx, src.Repo, issues); err != nil {
+		// A stale list is read while GitHub fails: its dependencies stay
+		// unknown rather than hold up the queue.
+		stale := len(issues) > 0 && issues[0].Stale != nil
+		if err := cachedDeps(ctx, src.Repo, issues); err != nil && !stale {
 			return nil, err
 		}
 		return issues, nil
@@ -218,11 +225,7 @@ func openIssues(ctx context.Context, src config.IssueSource) ([]Issue, error) {
 			return issues, nil
 		}
 		// Read in one query; its comments let the next read be conditional.
-		issues, err = issueList(ctx, src, "--state", "open")
-		if err == nil {
-			keepComments(issues)
-		}
-		return issues, err
+		return issueList(ctx, src, "--state", "open")
 	}
 	return issueList(ctx, src, "--state", "open")
 }
@@ -322,12 +325,9 @@ func parseView(data []byte, repo string) (Issue, bool, error) {
 const mergedLimit = 200
 
 func mergedPRs(ctx context.Context, repo string) (map[int]bool, error) {
-	cmd := exec.CommandContext(ctx, "gh", "pr", "list", "--repo", repo, "--state", "merged", "--limit", strconv.Itoa(mergedLimit), "--json", "number")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, stderr, err := ghExec(ctx, "pr", "list", "--repo", repo, "--state", "merged", "--limit", strconv.Itoa(mergedLimit), "--json", "number")
 	if err != nil {
-		return nil, fmt.Errorf("gh pr list %s --state merged: %w: %s", repo, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("gh pr list %s --state merged: %w: %s", repo, err, stderr)
 	}
 	var prs []struct {
 		Number int `json:"number"`
@@ -350,9 +350,13 @@ func (GH) Closed(ctx context.Context, src config.IssueSource, since time.Time) (
 	return issueList(ctx, src, "--state", "closed", "--search", "closed:>="+since.UTC().Format("2006-01-02"))
 }
 
+// listFields are the fields one query for a list asks for. The body and
+// the comments are what make a long list too heavy for GitHub to answer, so
+// they are read for each issue that changed (readIssueText).
+const listFields = "number,title,url,updatedAt,labels"
+
 func issueList(ctx context.Context, src config.IssueSource, filter ...string) ([]Issue, error) {
-	args := append([]string{"issue", "list", "--repo", src.Repo, "--limit", "200",
-		"--json", "number,title,body,url,updatedAt,comments,labels"}, filter...)
+	args := append([]string{"issue", "list", "--repo", src.Repo, "--limit", "200", "--json", listFields}, filter...)
 	if src.Label != "" {
 		args = append(args, "--label", src.Label)
 	}
@@ -362,12 +366,9 @@ func issueList(ctx context.Context, src config.IssueSource, filter ...string) ([
 	if src.Query != "" {
 		args = withSearch(args, src.Query)
 	}
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, stderr, err := ghExec(ctx, args...)
 	if err != nil {
-		return nil, fmt.Errorf("gh issue list %s: %w: %s", src.Repo, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("gh issue list %s: %w: %s", src.Repo, err, stderr)
 	}
 	var issues []Issue
 	if err := json.Unmarshal(out, &issues); err != nil {
@@ -375,33 +376,74 @@ func issueList(ctx context.Context, src config.IssueSource, filter ...string) ([
 	}
 	for i := range issues {
 		issues[i].Repo = src.Repo
-		if len(issues[i].Comments) < listedComments {
-			continue
-		}
-		// The list has the first comments only, and the signals are read from
-		// the last ones: a look answered since would stay asked.
-		all, err := allComments(ctx, src.Repo, issues[i].Number)
-		if err != nil {
-			return nil, err
-		}
-		issues[i].Comments = all
+	}
+	if err := readIssueText(ctx, issues); err != nil {
+		return nil, err
 	}
 	return issues, nil
 }
 
-// listedComments is how many comments `gh issue list` gives an issue at the
-// most: the first ones, oldest first.
-const listedComments = 100
+// textReads is how many issues' bodies and comments are read at once.
+const textReads = 8
+
+// readIssueText gives each issue its body and comments. One that did not
+// change since they were last read keeps them.
+func readIssueText(ctx context.Context, issues []Issue) error {
+	var changed []int
+	for n, i := range issues {
+		if body, comments, ok := keptIssueOf(i.Repo, i.Number, i.UpdatedAt); ok {
+			issues[n].Body, issues[n].Comments = body, comments
+		} else {
+			changed = append(changed, n)
+		}
+	}
+	errs := make([]error, len(issues))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, textReads)
+	for _, n := range changed {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			issues[n].Body, issues[n].Comments, errs[n] = issueText(ctx, issues[n].Repo, issues[n].Number)
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	keepComments(issues)
+	return nil
+}
+
+// issueText reads an issue's body and every comment, oldest first. The
+// signals are read from the last comments, so a page of the first ones is
+// not enough.
+func issueText(ctx context.Context, repo string, number int) (string, []Comment, error) {
+	out, err := gh(ctx, "api", fmt.Sprintf("repos/%s/issues/%d", repo, number))
+	if err != nil {
+		return "", nil, err
+	}
+	var raw struct {
+		Body     string `json:"body"`
+		Comments int    `json:"comments"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return "", nil, fmt.Errorf("gh api %s#%d: parse output: %w", repo, number, err)
+	}
+	if raw.Comments == 0 {
+		return raw.Body, nil, nil
+	}
+	comments, err := allComments(ctx, repo, number)
+	return raw.Body, comments, err
+}
 
 // allComments reads every comment of the issue, oldest first.
 func allComments(ctx context.Context, repo string, number int) ([]Comment, error) {
-	cmd := exec.CommandContext(ctx, "gh", "api", "--paginate", fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100", repo, number),
+	out, stderr, err := ghExec(ctx, "api", "--paginate", fmt.Sprintf("repos/%s/issues/%d/comments?per_page=100", repo, number),
 		"--jq", ".[] | {body, createdAt: .created_at, author: {login: .user.login}}")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("gh api %s#%d comments: %w: %s", repo, number, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("gh api %s#%d comments: %w: %s", repo, number, err, stderr)
 	}
 	comments, err := parseComments(out)
 	if err != nil {

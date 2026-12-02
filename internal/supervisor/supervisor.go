@@ -398,6 +398,9 @@ type workerState struct {
 	// and waiting is set while that mark says it waits for a person.
 	markSeen time.Time
 	waiting  bool
+	// feedbackTold is set while the owner has been told of the feedback-draft
+	// prompt on the worker's screen.
+	feedbackTold bool
 	// doneSince is when the worker was first found with nothing it can act
 	// on; zero while it has work. noWorkTold is set once the owner was told.
 	doneSince  time.Time
@@ -888,6 +891,16 @@ func (s *Supervisor) review(ctx context.Context, w config.Worker, st *workerStat
 		return err
 	}
 	idle := now.Sub(obs.LastActivity)
+	if feedbackDraftPrompt(terminal) {
+		// Said once: the worker idles until a person answers, so the reviewer
+		// has nothing to add and the same line each check would be noise.
+		if !st.feedbackTold {
+			st.feedbackTold = true
+			s.record(st, runlog.Checkin{Time: now, Worker: w.Name, Kind: kind, Verdict: runlog.VerdictNeedsOwner, Reason: feedbackDraftFix})
+		}
+		return nil
+	}
+	st.feedbackTold = false
 	// A reviewer that was limited and reads this is past its limit.
 	if st.reviewerLimited && st.limitOver == "" {
 		st.limitOver = reviewerAnswers

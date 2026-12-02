@@ -646,6 +646,13 @@ func (c Collector) collectOne(ctx context.Context, cfg *config.Config, m config.
 			report.Attention = append(report.Attention, fmt.Sprintf("%s: %s: %s", i.Repo, backlog.PRsUnreadWords, i.PRsUnread))
 		}
 	}
+	staleSeen := map[string]bool{}
+	for _, i := range issues {
+		if i.Stale != nil && i.Stale.Alert() && !staleSeen[i.Stale.Source] {
+			staleSeen[i.Stale.Source] = true
+			report.Attention = append(report.Attention, m.Name+": "+i.Stale.Words(time.Now()))
+		}
+	}
 	for _, err := range issueErrs {
 		report.Attention = append(report.Attention, "cannot list issues: "+err.Error())
 	}

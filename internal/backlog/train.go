@@ -328,13 +328,20 @@ func (GH) Comment(ctx context.Context, repo string, issue int, body string) erro
 	return err
 }
 
-func gh(ctx context.Context, args ...string) ([]byte, error) {
+// ghExec runs the GitHub CLI and returns its output and what it wrote to
+// stderr; a test replaces it.
+var ghExec = func(ctx context.Context, args ...string) ([]byte, string, error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	return out, strings.TrimSpace(stderr.String()), err
+}
+
+func gh(ctx context.Context, args ...string) ([]byte, error) {
+	out, stderr, err := ghExec(ctx, args...)
 	if err != nil {
-		return nil, fmt.Errorf("gh %s: %w: %s", strings.Join(args[:min(3, len(args))], " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("gh %s: %w: %s", strings.Join(args[:min(3, len(args))], " "), err, stderr)
 	}
 	return out, nil
 }
