@@ -1,11 +1,9 @@
 package backlog
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
@@ -352,16 +350,13 @@ func resolveDeps(ctx context.Context, repo string, issues []Issue) error {
 		q.WriteString("}\n")
 	}
 	q.WriteString("}")
-	cmd := exec.CommandContext(ctx, "gh", "api", "graphql", "-f", "query="+q.String())
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
 	// gh exits non-zero when any field could not be resolved, and still
 	// prints the answer: parseDeps decides whether it can be used.
-	out, runErr := cmd.Output()
+	out, stderr, runErr := ghExec(ctx, "api", "graphql", "-f", "query="+q.String())
 	native, state, err := parseDeps(out, repos)
 	if err != nil {
 		if runErr != nil {
-			return fmt.Errorf("gh api graphql %s dependencies: %w: %s", repo, runErr, strings.TrimSpace(stderr.String()))
+			return fmt.Errorf("gh api graphql %s dependencies: %w: %s", repo, runErr, stderr)
 		}
 		return fmt.Errorf("%s dependencies: %w", repo, err)
 	}

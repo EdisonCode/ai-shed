@@ -41,8 +41,8 @@ var errColdComments = errors.New("too many issues changed to read their comments
 // maxCommentReads is how many issues' comments a list reads one by one.
 const maxCommentReads = 8
 
-// commentCache keeps each issue's comments as of the time the issue last
-// changed: an issue that did not change is not read again.
+// commentCache keeps each issue's body and comments as of the time the
+// issue last changed: an issue that did not change is not read again.
 var commentCache = struct {
 	sync.Mutex
 	kept map[string]keptComments
@@ -50,15 +50,16 @@ var commentCache = struct {
 
 type keptComments struct {
 	updated  time.Time
+	body     string
 	comments []Comment
 }
 
-// keepComments keeps the comments of issues read some other way.
+// keepComments keeps the body and comments of issues read some other way.
 func keepComments(issues []Issue) {
 	commentCache.Lock()
 	defer commentCache.Unlock()
 	for _, i := range issues {
-		commentCache.kept[issueKey(i.Repo, i.Number)] = keptComments{updated: i.UpdatedAt, comments: i.Comments}
+		commentCache.kept[issueKey(i.Repo, i.Number)] = keptComments{updated: i.UpdatedAt, body: i.Body, comments: i.Comments}
 	}
 }
 
@@ -69,6 +70,15 @@ func keptCommentsOf(repo string, number int, updated time.Time) ([]Comment, bool
 	defer commentCache.Unlock()
 	k, ok := commentCache.kept[issueKey(repo, number)]
 	return k.comments, ok && k.updated.Equal(updated)
+}
+
+// keptIssueOf returns an issue's body and comments if they were read since
+// it last changed.
+func keptIssueOf(repo string, number int, updated time.Time) (string, []Comment, bool) {
+	commentCache.Lock()
+	defer commentCache.Unlock()
+	k, ok := commentCache.kept[issueKey(repo, number)]
+	return k.body, k.comments, ok && k.updated.Equal(updated)
 }
 
 func issueKey(repo string, number int) string { return repo + "#" + strconv.Itoa(number) }

@@ -316,6 +316,36 @@ func TestIssuesWhosePullRequestsCouldNotBeReadAreListedWithOneLineSayingSo(t *te
 	}
 }
 
+func TestAStaleIssueListIsReportedOnceAfterEnoughFailedReads(t *testing.T) {
+	stale := func(fails int) *backlog.Stale {
+		return &backlog.Stale{Source: "org/app (label machine:box)", Since: time.Now().Add(-20 * time.Minute), Fails: fails, Err: "HTTP 502"}
+	}
+	a, b := issue(12), issue(13)
+	a.Stale, b.Stale = stale(backlog.StaleAlertAfter), stale(backlog.StaleAlertAfter)
+	c := Collector{Runner: fakeRunner{}, Lister: fakeLister{issues: []backlog.Issue{a, b}}}
+	m := c.Collect(context.Background(), oneMachine())[0]
+	lines := 0
+	for _, line := range m.Attention {
+		if strings.Contains(line, "cannot be read from GitHub") {
+			lines++
+			if !strings.Contains(line, "org/app (label machine:box)") || !strings.Contains(line, "20m0s ago") || !strings.Contains(line, "HTTP 502") {
+				t.Fatalf("line = %q, want the source, its age and the error", line)
+			}
+		}
+	}
+	if len(m.Issues) != 2 || lines != 1 {
+		t.Fatalf("attention = %q, want one line for the source; issues = %d, want both listed", m.Attention, len(m.Issues))
+	}
+
+	a.Stale, b.Stale = stale(backlog.StaleAlertAfter-1), stale(backlog.StaleAlertAfter-1)
+	c.Lister = fakeLister{issues: []backlog.Issue{a, b}}
+	for _, line := range c.Collect(context.Background(), oneMachine())[0].Attention {
+		if strings.Contains(line, "cannot be read from GitHub") {
+			t.Fatalf("line = %q, want none before %d failed reads", line, backlog.StaleAlertAfter)
+		}
+	}
+}
+
 func TestRenderSummarizesWhatNeedsTheOwner(t *testing.T) {
 	res := healthy()
 	res.Checks = []probe.CheckResult{{Name: "claude"}}
